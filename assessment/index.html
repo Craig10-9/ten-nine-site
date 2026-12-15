@@ -66,7 +66,10 @@ var app=document.getElementById("app"), advanceTimer=null, scoreTimer=null;
 function key(si,i){return SECTIONS[si].id+"-"+i;}
 function allDone(){return QUESTIONS.every(function(q){return S.answers[q.key]>=1&&S.answers[q.key]<=5;});}
 function persist(){try{localStorage.setItem(STORE,JSON.stringify({screen:S.screen,page:S.page,answers:S.answers,saved:S.saved,waitEmail:S.waitEmail}));}catch(e){}}
-try{var stored=JSON.parse(localStorage.getItem(STORE)||"null");if(stored){QUESTIONS.forEach(function(q){var v=stored.answers&&stored.answers[q.key];if(Number.isInteger(v)&&v>=1&&v<=5)S.answers[q.key]=v;});S.page=Math.max(0,Math.min(24,stored.page||0));S.saved=!!stored.saved;S.waitEmail=stored.waitEmail||null;if(["welcome","quiz","midpoint","results","account","download"].indexOf(stored.screen)>=0)S.screen=stored.screen;if(["results","account","download"].indexOf(S.screen)>=0&&!allDone())S.screen="quiz";}}catch(e){}
+// 10-9: the app's three-week review opens ?retake=1, so a returning person always gets a fresh attempt, never an old saved session.
+var tnRetake=/[?&]retake=1/.test(location.search);
+if(tnRetake){try{localStorage.removeItem(STORE);localStorage.removeItem(PENDING);}catch(e){}}
+try{var stored=tnRetake?null:JSON.parse(localStorage.getItem(STORE)||"null");if(stored){QUESTIONS.forEach(function(q){var v=stored.answers&&stored.answers[q.key];if(Number.isInteger(v)&&v>=1&&v<=5)S.answers[q.key]=v;});S.page=Math.max(0,Math.min(24,stored.page||0));S.saved=!!stored.saved;S.waitEmail=stored.waitEmail||null;if(["welcome","quiz","midpoint","results","account","download"].indexOf(stored.screen)>=0)S.screen=stored.screen;if(["results","account","download"].indexOf(S.screen)>=0&&!allDone())S.screen="quiz";}}catch(e){}
   function compute() {
     var a = S.answers, states = {}, traits = {};
     SECTIONS.forEach(function (sec, si) {
@@ -87,12 +90,20 @@ try{var stored=JSON.parse(localStorage.getItem(STORE)||"null");if(stored){QUESTI
   }
   async function saveForUser(user) {
     if (!sb || !user || !allDone()) return false;
-    var ex = await sb.from("check_ins").select("id").eq("user_id", user.id).eq("source", "web").limit(1);
-    if (ex.error) throw ex.error;
-    if (!(ex.data && ex.data.length)) {
-      var ins = await sb.from("check_ins").insert(buildRow(user.id));
-      if (ins.error) throw ins.error;
-    }
+    // 10-9: each finished attempt is its own row, so day one stays and every three-week retake is
+    // saved alongside it. Only a second save of this same attempt (same answers as the latest row) is skipped.
+    if (saveForUser.busy) return saveForUser.busy;
+    saveForUser.busy = (async function () {
+      var ex = await sb.from("check_ins").select("answers").eq("user_id", user.id).eq("source", "web").order("created_at", { ascending: false }).limit(1);
+      if (ex.error) throw ex.error;
+      var last = ex.data && ex.data[0] ? ex.data[0].answers : null;
+      var same = last && QUESTIONS.every(function (q) { return last[q.key] === S.answers[q.key]; });
+      if (!(S.saved && same)) {
+        var ins = await sb.from("check_ins").insert(buildRow(user.id));
+        if (ins.error) throw ins.error;
+      }
+    })();
+    try { await saveForUser.busy; } finally { saveForUser.busy = null; }
     S.saved = true; S.waitEmail = null;
     try { localStorage.removeItem(PENDING); } catch (e) {}
     persist();
